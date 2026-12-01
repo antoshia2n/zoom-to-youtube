@@ -27,7 +27,7 @@ import { WorkerEntrypoint } from "cloudflare:workers";
 import { buildArchiveList, readSheetFailures, tallyByYear, type ArchiveEnv, type ArchiveListResult, type ArchiveRow } from "./archive";
 import { recKey, type LegacyRec } from "./legacy";
 import { cleanSummary, transcribeSummary } from "./transcribe";
-import { labelsEdit, memberData, memberInfo, memberPage, memberStream, memberVideo, metaSet, refreshShelfItems, routeConfig, routeConfigSet, routeDone, routeSet, shareIssue, shareSet, shelfList, suggestKai, suggestThumbs, thumbSet, thumbsOf, weeklyCheck } from "./shelf";
+import { labelsEdit, memberData, memberInfo, memberPage, memberStream, memberVideo, metaSet, refreshShelfItems, routeConfig, routeConfigSet, routeDone, routeSet, shareIssue, shareSet, shelfList, suggestKai, suggestThumbs, thumbSet, thumbsOf, transcriptFor, weeklyCheck } from "./shelf";
 import { saveContentImages, type ContentDriveEnv, type SaveContentImagesInput } from "./content-drive";
 import { uploadAbort, uploadComplete, uploadPart, uploadStart } from "./upload";
 import { inboxDone, inboxStatus, inboxTake, readDriveImage } from "./results-drive";
@@ -170,6 +170,11 @@ export class ArchiveApi extends WorkerEntrypoint<ArchiveEnv> {
 
   async shelf(): Promise<object> {
     return shelfList(this.env);
+  }
+
+  /** 第57版：録画 1 本の文字起こしだけ（cues＝そのまま・clean＝整えた版）。マーケくんの録画の詳細の「文字起こし」タブが読む */
+  async transcript(id: string): Promise<object> {
+    return transcriptFor(this.env, id);
   }
 
   /** 第38版：毎週の確認。直近 days 日（既定 7）の録画が R2・ドライブ・（スイッチがオンなら）YouTube にそろったか。読むだけ */

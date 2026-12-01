@@ -15,6 +15,7 @@
 import { outputText, parseJson, type ArchiveEnv } from "./archive";
 import { mainVideo, recKey, type LegacyRec } from "./legacy";
 import {
+  cleanKey,
   ensureShort,
   jKey,
   lKey,
@@ -235,7 +236,7 @@ export async function routeDone(env: ArchiveEnv, id: string, contentId: string):
 /** YouTube へ上げる候補（棚のスイッチがオンで、まだ上がっていない新しい録画） */
 export async function shelfYoutubeCandidates(env: ArchiveEnv): Promise<{ jobKey: string; title: string; label: string }[]> {
   const all = await items(env);
-  const metas = await listJson<Meta>(env.STORE, "shelf/meta/");
+  const metas = await listJsonCached<Meta>(env.STORE, "shelf/meta/");
   const out: { jobKey: string; title: string; label: string }[] = [];
   for (const it of all) {
     if (it.kind !== "new" || it.youtube || !it.playable) continue;
@@ -257,7 +258,7 @@ export async function shelfYoutubeCandidates(env: ArchiveEnv): Promise<{ jobKey:
  * 管理シートと結び付いた録画（managed）はシートが正本なので、呼ぶ側で外す
  */
 export async function shelfMetaById(env: ArchiveEnv): Promise<Map<string, { title?: string; kai?: string }>> {
-  const metas = await listJson<Meta>(env.STORE, "shelf/meta/");
+  const metas = await listJsonCached<Meta>(env.STORE, "shelf/meta/");
   const out = new Map<string, { title?: string; kai?: string }>();
   for (const [key, m] of metas) {
     const id = key.replace(/^shelf\/meta\//, "").replace(/\.json$/, "");
@@ -281,6 +282,61 @@ async function listJson<T>(store: R2Bucket, prefix: string): Promise<Map<string,
     if (!page.truncated) break;
     cursor = page.cursor;
   }
+  return out;
+}
+
+/**
+ * 第57版（2026-12-01 Naoki「素材の棚の読み込みが遅い」）：listJson の控えつき。
+ * 録画の棚を開くたびに shelf/meta/・shelf/sug/ の小さな JSON を 1 つずつ全部読んでいた（一覧が 20 秒を超えて打ち切り・今週の確認 約 11 秒）。
+ * 中身を cache/list/<prefix>.json に 1 つにまとめて持ち、置き場の一覧（1 回の list で 1000 件）の uploaded と比べて、
+ * 変わったものと新しいものだけを読み直す。消えたものは一覧に出ないので控えからも落ちる。書く側は何も変えなくてよい。
+ */
+interface ListCache<T> { v: 1; e: Record<string, { u: number; d: T | null }> }
+const listCacheKey = (prefix: string) => "cache/list/" + prefix.replace(/[^A-Za-z0-9]/g, "_") + ".json";
+async function listJsonCached<T>(store: R2Bucket, prefix: string): Promise<Map<string, T>> {
+  const cKey = listCacheKey(prefix);
+  let prev: ListCache<T>["e"] = {};
+  try {
+    const c = await readJson<ListCache<T>>(store, cKey);
+    if (c && c.v === 1 && c.e) prev = c.e;
+  } catch {
+    /* 控えが壊れていたら、全部読み直して作り直す */
+  }
+  const next: ListCache<T>["e"] = {};
+  const toRead: { key: string; u: number }[] = [];
+  let cursor: string | undefined;
+  let listedAll = false;
+  for (let g = 0; g < 50; g++) {
+    const page = await store.list({ prefix, cursor });
+    for (const o of page.objects) {
+      const u = o.uploaded instanceof Date ? o.uploaded.getTime() : Date.parse(String(o.uploaded));
+      const p = prev[o.key];
+      if (p && p.u === u) next[o.key] = p;
+      else toRead.push({ key: o.key, u });
+    }
+    if (!page.truncated) {
+      listedAll = true;
+      break;
+    }
+    cursor = page.cursor;
+  }
+  for (let i = 0; i < toRead.length; i += 50) {
+    await Promise.all(
+      toRead.slice(i, i + 50).map(async ({ key, u }) => {
+        let d: T | null = null;
+        try {
+          d = await readJson<T>(store, key);
+        } catch {
+          d = null;
+        }
+        next[key] = { u, d };
+      }),
+    );
+  }
+  const dropped = Object.keys(prev).some((k) => !(k in next));
+  if (listedAll && (toRead.length || dropped)) await store.put(cKey, JSON.stringify({ v: 1, e: next }));
+  const out = new Map<string, T>();
+  for (const [k, x] of Object.entries(next)) if (x.d) out.set(k, x.d);
   return out;
 }
 
@@ -478,16 +534,25 @@ async function shareOf(env: ArchiveEnv, it: Item, have?: Set<string>): Promise<S
   return null;
 }
 
-export async function shelfList(env: ArchiveEnv): Promise<{ ok: true; total: number; counts: Record<string, number>; short_link_ready: boolean; rows: ShelfRow[] }> {
-  const all = await items(env);
-  const metas = await listJson<Meta>(env.STORE, "shelf/meta/");
-  const sugs = await listJson<Sug>(env.STORE, "shelf/sug/");
-  const thumbs = await readThumbs(env);
-  const shortOk = await shortHostOk(env.STORE);
+export async function shelfList(env: ArchiveEnv): Promise<{ ok: true; total: number; counts: Record<string, number>; short_link_ready: boolean; rows: ShelfRow[]; took_ms: Record<string, number> }> {
+  // 第57版：どこで時間がかかったかを返す（棚の遅さを次に測るため）。読み込みは並べて走らせる
+  const t0 = Date.now();
+  const took: Record<string, number> = {};
+  const lap = <X>(name: string, p: Promise<X>) => p.then((v) => ((took[name] = Date.now() - t0), v));
+  const [all, metas, sugs, thumbs, shortOk, haveJ, haveL, haveU] = await Promise.all([
+    lap("items", items(env)),
+    lap("meta", listJsonCached<Meta>(env.STORE, "shelf/meta/")),
+    lap("sug", listJsonCached<Sug>(env.STORE, "shelf/sug/")),
+    lap("thumbs", readThumbs(env)),
+    shortHostOk(env.STORE),
+    listKeys(env.STORE, "share/j/"),
+    listKeys(env.STORE, "share/l/"),
+    listKeys(env.STORE, "share/u/"),
+  ]);
   const rows: ShelfRow[] = [];
   // 共有の控えは数十件なので 1 件ずつ引く（並べて引く）
-  const have = new Set([...(await listKeys(env.STORE, "share/j/")), ...(await listKeys(env.STORE, "share/l/")), ...(await listKeys(env.STORE, "share/u/"))]);
-  const shares = await Promise.all(all.map((it) => shareOf(env, it, have)));
+  const have = new Set([...haveJ, ...haveL, ...haveU]);
+  const shares = await lap("shares", Promise.all(all.map((it) => shareOf(env, it, have))));
   all.forEach((it, i) => {
     const meta = metas.get(metaKey(it.id));
     const sug = sugs.get(sugKey(it.id));
@@ -543,7 +608,8 @@ export async function shelfList(env: ArchiveEnv): Promise<{ ok: true; total: num
   counts.sug_from_title = all.filter((it) => sugs.get(sugKey(it.id))?.why.startsWith(FROM_TITLE)).length;
   counts.sug_none_ai_failed = none.filter((g) => g.why.startsWith("AI が答えなかった")).length;
   counts.sug_none_other = none.length - counts.sug_none_no_transcript - counts.sug_none_ai_failed - counts.sug_none_title;
-  return { ok: true, total: rows.length, counts, short_link_ready: shortOk, rows };
+  took.all = Date.now() - t0;
+  return { ok: true, total: rows.length, counts, short_link_ready: shortOk, rows, took_ms: took };
 }
 
 async function findItem(env: ArchiveEnv, id: string): Promise<Item | null> {
@@ -599,7 +665,7 @@ export async function shareSet(env: ArchiveEnv, id: string, opts: { stopped?: bo
 /* ------------------------------------------------------------------ */
 
 async function knownLabels(env: ArchiveEnv): Promise<string[]> {
-  const metas = await listJson<Meta>(env.STORE, "shelf/meta/");
+  const metas = await listJsonCached<Meta>(env.STORE, "shelf/meta/");
   return [...new Set([...metas.values()].flatMap((m) => m.labels ?? []))];
 }
 
@@ -751,8 +817,8 @@ async function askKai(env: ArchiveEnv, instructions: string, input: string): Pro
 
 export async function suggestKai(env: ArchiveEnv, limit = 8): Promise<object> {
   if (!env.AI) return { ok: false, error: "no_ai" };
-  const metas = await listJson<Meta>(env.STORE, "shelf/meta/");
-  const sugs = await listJson<Sug>(env.STORE, "shelf/sug/");
+  const metas = await listJsonCached<Meta>(env.STORE, "shelf/meta/");
+  const sugs = await listJsonCached<Sug>(env.STORE, "shelf/sug/");
   // 新しい録画から読む（使う見込みが高く、古い録画は文字起こしが無いことが多いため）。文字起こしが無くて止まったものも読み直す
   const todo = (await items(env))
     .filter((it) => {
@@ -960,7 +1026,7 @@ export async function thumbsOf(env: ArchiveEnv, ids: string[]): Promise<object> 
 export async function labelsEdit(env: ArchiveEnv, opts: { action: "rename" | "delete"; from: string; to?: string }): Promise<object> {
   const from = labelKey(String(opts?.from ?? ""));
   if (!from) return { ok: false, error: "from_required" };
-  const metas = await listJson<Meta>(env.STORE, "shelf/meta/");
+  const metas = await listJsonCached<Meta>(env.STORE, "shelf/meta/");
   const known = [...new Set([...metas.values()].flatMap((m) => m.labels ?? []))];
   let to = "";
   if (opts.action === "rename") {
@@ -1036,6 +1102,28 @@ export async function memberStream(env: ArchiveEnv, key: string, range?: string 
   return streamVideo(new Request("https://member.local/video", { method: method === "HEAD" ? "HEAD" : "GET", headers }), env, k);
 }
 
+/**
+ * 第57版（2026-12-01 Naoki「録画した素材の文字起こしだけ欲しい」）：文字起こしだけを返す。
+ * 見る画面と同じ形（話者は シアニン／参加者 n に伏せる）。整えた版があれば clean に段落で入る。
+ * 音声だけの録画も、文字起こしがあれば返す（見る画面の可否とは別）。手で上げたものは文字起こしが無い
+ */
+export async function transcriptFor(env: ArchiveEnv, id: string): Promise<object> {
+  const it = await findItem(env, String(id ?? ""));
+  if (!it) return { ok: false, error: "not_found" };
+  let vttKey: string | null = null;
+  if (it.kind === "legacy") {
+    const r = await readJson<LegacyRec>(env.STORE, recKey(it.id));
+    vttKey = r?.files.find((f) => f.type === "TRANSCRIPT" && f.r2Done && f.r2Key)?.r2Key ?? null;
+  } else if (it.kind === "new") {
+    const j = await readJson<JobLike>(env.STORE, jobKeyOf(it.id));
+    vttKey = j?.r2Key ? j.r2Key.replace(/\.mp4$/i, ".vtt") : null;
+  }
+  const ck = it.kind === "upload" ? null : cleanKey(it.id);
+  const [meta, cues, clean] = await Promise.all([readJson<Meta>(env.STORE, metaKey(it.id)), playerCues(env, vttKey), playerClean(env, ck)]);
+  const title = (!it.managed && meta?.title) || it.baseTitle || "録画";
+  return { ok: true, id: it.id, title, date: it.date, cues, clean };
+}
+
 /** 会員サイトに入れるときに写す中身（名前・要約・目次・長さ） */
 export async function memberInfo(env: ArchiveEnv, id: string): Promise<object> {
   const m = await memberMedia(env, id);
@@ -1092,8 +1180,8 @@ export async function weeklyCheck(env: ArchiveEnv, days = 7): Promise<{ ok: true
   const n = Math.max(1, Math.min(31, Math.floor(days)));
   const until = todayJst();
   const since = new Date(Date.parse(`${until}T00:00:00+09:00`) - (n - 1) * 86400000 + 9 * 3600000).toISOString().slice(0, 10);
-  const jobs = await listJson<WeeklyJob>(env.STORE, "job/");
-  const metas = await listJson<Meta>(env.STORE, "shelf/meta/");
+  // 第57版：控えつきで読む（変わったものだけ読み直す）
+  const [jobs, metas] = await Promise.all([listJsonCached<WeeklyJob>(env.STORE, "job/"), listJsonCached<Meta>(env.STORE, "shelf/meta/")]);
   const rows: WeeklyRow[] = [];
   for (const [, j] of jobs) {
     if (!j.recId || !j.date || j.date < since) continue;
