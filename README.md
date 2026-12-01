@@ -108,6 +108,10 @@ Settings → Variables and Secrets に **Type: Secret** で3つ。
 
 R2 バケット `zoom-to-youtube` を binding 名 `STORE` で使う。
 
+## 録画の棚の読み方（第57版）
+
+棚を開くたびに `shelf/meta/`・`shelf/sug/`・`job/` を全部読まないよう、中身を `cache/list/<prefix>.json` にまとめて持つ。置き場の一覧の `uploaded` と比べて、変わったものだけ読み直す（消したものは自然に落ちる）。控えを消しても次に開いたときに作り直すだけ。
+
 ## 反映のしかた
 
 main に上げると Cloudflare が自動で作り直す。Build command `npm install` / Deploy command `npx wrangler deploy`。
